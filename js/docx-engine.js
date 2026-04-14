@@ -109,35 +109,36 @@ class DocxEngine {
             }
         }
 
-        // Replace placeholders in the XML
+        // Merge split runs before replacement.
+        // Word frequently splits text like <<CLIENT NAME>> across multiple
+        // <w:r> elements for internal tracking (spell-check, revision history).
+        // This makes regex replacement fail because the placeholder isn't
+        // contiguous in the XML. We fix it by merging runs back together.
+        this._mergeAdjacentRuns(doc);
+        this._fixSplitPlaceholders(doc);
+
+        // Serialize and do string-level replacement
         const serializer = new XMLSerializer();
-        let xmlString = serializer.serializeToString(doc);
+        let xmlString = this._replaceInXmlString(
+            serializer.serializeToString(doc), variables
+        );
 
-        // Replace variable placeholders
-        if (variables && Object.keys(variables).length > 0) {
-            for (const [name, value] of Object.entries(variables)) {
-                // Placeholders might be split across XML runs, so we handle both cases:
-                // 1. Simple case: placeholder is in a single text node
-                const escaped = value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-                const pattern = new RegExp(`&lt;&lt;${this._escapeRegex(name)}&gt;&gt;`, 'g');
-                xmlString = xmlString.replace(pattern, escaped);
-                // 2. Also try the raw form (in case serializer didn't escape)
-                const rawPattern = new RegExp(`<<${this._escapeRegex(name)}>>`, 'g');
-                xmlString = xmlString.replace(rawPattern, escaped);
-            }
-        }
-
-        // Evaluate and replace formulas
-        if (this.formulas.length > 0) {
-            xmlString = this._evaluateFormulas(xmlString, variables);
-        }
-
-        // Build the new ZIP
+        // Build the new ZIP, also replacing placeholders in headers/footers
         const newZip = new JSZip();
         for (const [path, file] of Object.entries(this.zip.files)) {
             if (file.dir) continue;
             if (path === 'word/document.xml') {
                 newZip.file(path, xmlString);
+            } else if (/^word\/(header|footer)\d+\.xml$/.test(path)) {
+                // Process headers and footers for placeholder replacement too
+                let partXml = await file.async('string');
+                const partDoc = parser.parseFromString(partXml, 'application/xml');
+                this._mergeAdjacentRuns(partDoc);
+                this._fixSplitPlaceholders(partDoc);
+                partXml = this._replaceInXmlString(
+                    serializer.serializeToString(partDoc), variables
+                );
+                newZip.file(path, partXml);
             } else {
                 newZip.file(path, await file.async('uint8array'));
             }
@@ -289,6 +290,159 @@ class DocxEngine {
                 }
             }
         }
+    }
+
+    /**
+     * Replace placeholders and formulas in a serialized XML string.
+     * Shared by document.xml and header/footer processing.
+     */
+    _replaceInXmlString(xmlString, variables) {
+        if (variables && Object.keys(variables).length > 0) {
+            for (const [name, value] of Object.entries(variables)) {
+                const escaped = value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+                const pattern = new RegExp(`&lt;&lt;${this._escapeRegex(name)}&gt;&gt;`, 'g');
+                xmlString = xmlString.replace(pattern, escaped);
+                const rawPattern = new RegExp(`<<${this._escapeRegex(name)}>>`, 'g');
+                xmlString = xmlString.replace(rawPattern, escaped);
+            }
+        }
+        if (this.formulas.length > 0) {
+            xmlString = this._evaluateFormulas(xmlString, variables);
+        }
+        return xmlString;
+    }
+
+    // ── Run Merging ──
+    // Word splits text across multiple <w:r> elements for internal reasons
+    // (spell-check boundaries, revision tracking, editing cursor positions).
+    // A placeholder like <<CLIENT NAME>> can become:
+    //   <w:r><w:t><<</w:t></w:r>
+    //   <w:r><w:t>CLIENT NAME</w:t></w:r>
+    //   <w:r><w:t>>></w:t></w:r>
+    // These methods reassemble split runs so placeholders are contiguous.
+
+    /**
+     * Pass 1: Merge adjacent runs that have identical formatting (rPr).
+     * This handles the most common case — Word splitting text for no
+     * visible reason. Safe because formatting is preserved exactly.
+     */
+    _mergeAdjacentRuns(doc) {
+        const paragraphs = doc.getElementsByTagNameNS(W_NS, 'p');
+        for (const p of Array.from(paragraphs)) {
+            const runs = this._getDirectChildRuns(p);
+            if (runs.length < 2) continue;
+
+            let i = 0;
+            while (i < runs.length - 1) {
+                if (this._runPropsMatch(runs[i], runs[i + 1])) {
+                    const tCurr = this._getOrCreateT(runs[i]);
+                    const tNext = runs[i + 1].getElementsByTagNameNS(W_NS, 't');
+                    if (tCurr && tNext.length > 0) {
+                        tCurr.textContent += Array.from(tNext).map(t => t.textContent).join('');
+                        tCurr.setAttributeNS('http://www.w3.org/XML/1998/namespace', 'xml:space', 'preserve');
+                    }
+                    p.removeChild(runs[i + 1]);
+                    runs.splice(i + 1, 1);
+                } else {
+                    i++;
+                }
+            }
+        }
+    }
+
+    /**
+     * Pass 2: Find placeholders that still span multiple (differently-formatted)
+     * runs and merge just those runs. Uses the first run's formatting.
+     */
+    _fixSplitPlaceholders(doc) {
+        const paragraphs = doc.getElementsByTagNameNS(W_NS, 'p');
+        for (const p of Array.from(paragraphs)) {
+            const runs = this._getDirectChildRuns(p);
+            if (runs.length < 2) continue;
+
+            const runTexts = runs.map(r => this._getRunText(r));
+            const fullText = runTexts.join('');
+            if (!fullText.includes('<<') || !fullText.includes('>>')) continue;
+
+            // Build character → run index mapping
+            const charToRun = [];
+            for (let ri = 0; ri < runTexts.length; ri++) {
+                for (let ci = 0; ci < runTexts[ri].length; ci++) {
+                    charToRun.push(ri);
+                }
+            }
+
+            // Find placeholders that span multiple runs
+            const allRe = /<<[^>]*>>/g;
+            let match;
+            const mergeRanges = [];
+
+            while ((match = allRe.exec(fullText)) !== null) {
+                const startRun = charToRun[match.index];
+                const endRun = charToRun[match.index + match[0].length - 1];
+                if (startRun !== endRun) {
+                    mergeRanges.push({ start: startRun, end: endRun });
+                }
+            }
+
+            if (mergeRanges.length === 0) continue;
+
+            // Merge in reverse order to preserve indices
+            for (const range of mergeRanges.reverse()) {
+                const keepRun = runs[range.start];
+                const keepT = this._getOrCreateT(keepRun);
+                if (!keepT) continue;
+
+                let merged = runTexts[range.start];
+                for (let i = range.start + 1; i <= range.end; i++) {
+                    merged += runTexts[i];
+                    p.removeChild(runs[i]);
+                }
+                keepT.textContent = merged;
+                keepT.setAttributeNS('http://www.w3.org/XML/1998/namespace', 'xml:space', 'preserve');
+                runs.splice(range.start + 1, range.end - range.start);
+                // Update runTexts to match
+                runTexts.splice(range.start, range.end - range.start + 1, merged);
+            }
+        }
+    }
+
+    /** Get direct child <w:r> elements of a paragraph (not from nested structures) */
+    _getDirectChildRuns(p) {
+        const runs = [];
+        for (const child of Array.from(p.childNodes)) {
+            if (child.nodeType === 1 && child.localName === 'r' && child.namespaceURI === W_NS) {
+                runs.push(child);
+            }
+        }
+        return runs;
+    }
+
+    /** Get the concatenated text of all <w:t> elements in a run */
+    _getRunText(run) {
+        const texts = run.getElementsByTagNameNS(W_NS, 't');
+        return Array.from(texts).map(t => t.textContent).join('');
+    }
+
+    /** Get the first <w:t> in a run, or create one if missing */
+    _getOrCreateT(run) {
+        const existing = run.getElementsByTagNameNS(W_NS, 't')[0];
+        if (existing) return existing;
+        const doc = run.ownerDocument;
+        const t = doc.createElementNS(W_NS, 'w:t');
+        t.setAttributeNS('http://www.w3.org/XML/1998/namespace', 'xml:space', 'preserve');
+        run.appendChild(t);
+        return t;
+    }
+
+    /** Check if two runs have identical formatting (rPr) */
+    _runPropsMatch(run1, run2) {
+        const rPr1 = run1.getElementsByTagNameNS(W_NS, 'rPr')[0];
+        const rPr2 = run2.getElementsByTagNameNS(W_NS, 'rPr')[0];
+        if (!rPr1 && !rPr2) return true;
+        if (!rPr1 || !rPr2) return false;
+        const s = new XMLSerializer();
+        return s.serializeToString(rPr1) === s.serializeToString(rPr2);
     }
 
     /**
